@@ -1,0 +1,4 @@
+* text=auto
+*.bat text eol=crlf
+*.min.js -diff linguist-vendored
+vendor/** linguist-vendored

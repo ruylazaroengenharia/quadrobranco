@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# PyInstaller (construir.bat)
+build/
+dist/
+*.spec
+QuadroBranco.exe
+
+# adb (baixe do site oficial do Android; não versionar)
+platform-tools/
+platform-tools-*/
+
+# Configuração local (a chave da API fica em %APPDATA%, mas por garantia)
+config.json
+
+# Sistema
+.DS_Store
+Thumbs.db
+desktop.ini

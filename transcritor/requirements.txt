@@ -1,0 +1,4 @@
+livekit==1.2.1
+livekit-api==1.2.2
+faster-whisper==1.2.1
+numpy

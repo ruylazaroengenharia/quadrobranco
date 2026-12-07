@@ -38,13 +38,34 @@ def base_dirs():
     return dirs
 
 
+def adb_fixo(origem):
+    """O .exe abre o adb numa pasta temporária com nome diferente a cada vez, e o
+    firewall do Windows trata cada uma como um programa novo (e pergunta de novo).
+    Por isso o adb é copiado uma vez para uma pasta fixa e usado sempre de lá."""
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    destino_dir = os.path.join(base, "QuadroBranco", "adb")
+    try:
+        os.makedirs(destino_dir, exist_ok=True)
+        pasta = os.path.dirname(origem)
+        for nome in os.listdir(pasta):
+            if nome.lower().startswith("adb"):
+                o, d = os.path.join(pasta, nome), os.path.join(destino_dir, nome)
+                if not os.path.isfile(d) or os.path.getsize(d) != os.path.getsize(o):
+                    shutil.copy2(o, d)
+        destino = os.path.join(destino_dir, os.path.basename(origem))
+        return destino if os.path.isfile(destino) else origem
+    except OSError:
+        return origem
+
+
 def find_adb():
     exe = "adb.exe" if os.name == "nt" else "adb"
+    meipass = getattr(sys, "_MEIPASS", None)
     for b in base_dirs():
         for sub in ("adb", "platform-tools", ""):
             p = os.path.join(b, sub, exe)
             if os.path.isfile(p):
-                return p
+                return adb_fixo(p) if meipass and b == meipass else p
     return shutil.which("adb")
 
 

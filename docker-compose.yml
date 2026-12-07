@@ -1,0 +1,55 @@
+# Quadro Branco online: app + reunião (LiveKit) + transcrição (Whisper) + Caddy (HTTPS automático)
+# Uso:  cp .env.exemplo .env   (edite)   e depois   docker compose up -d --build
+services:
+  quadro:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - dados:/dados
+
+  livekit:
+    image: livekit/livekit-server:v1.13.10
+    restart: unless-stopped
+    # rede do host: recomendado pelo LiveKit para áudio/vídeo com bom desempenho
+    network_mode: host
+    command: --config /etc/livekit.yaml
+    environment:
+      - "LIVEKIT_KEYS=${LIVEKIT_API_KEY}: ${LIVEKIT_API_SECRET}"
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+
+  transcritor:
+    build: ./transcritor
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      - LIVEKIT_URL=ws://host.docker.internal:7880
+      - QB_INTERNO_URL=http://quadro:8000
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - modelos:/modelos
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on:
+      - quadro
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - DOMINIO=${DOMINIO}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  dados:
+  modelos:
+  caddy_data:
+  caddy_config:

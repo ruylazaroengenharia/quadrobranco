@@ -1,0 +1,19 @@
+{$DOMINIO} {
+	# compacta só os arquivos JavaScript (não mexe no fluxo ao vivo do quadro)
+	@js path *.js
+	encode @js gzip
+
+	# rota usada só entre os containers (transcritor -> quadro): fechada para a internet
+	handle /interno/* {
+		respond 404
+	}
+
+	# reunião: o navegador fala com o LiveKit por wss://DOMINIO/livekit
+	handle_path /livekit/* {
+		reverse_proxy host.docker.internal:7880
+	}
+
+	handle {
+		reverse_proxy quadro:8000
+	}
+}

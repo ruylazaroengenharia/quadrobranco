@@ -17,45 +17,77 @@ import ia
 
 PORT = 8000
 
-lock = threading.Lock()
-history = []          # traços desenhados até agora
-objs = {}             # objetos (diagramas, textos, desenhos) por id
-clients = []          # filas dos navegadores conectados
-state = {"orient": "land"}
+TIPOS = ("seg", "clear", "orient", "obj", "mv", "del", "rmsegs")
+MAX_CORPO = 12 * 1024 * 1024      # maior pedido aceito (imagens de rabisco)
 
 
-def broadcast(ev):
-    with lock:
-        t = ev["t"]
-        if t == "clear":
-            history.clear()
-            objs.clear()
-        elif t == "orient":
-            state["orient"] = ev["v"]
-        elif t == "obj":
-            objs[ev["id"]] = ev
-        elif t == "mv":
-            o = objs.get(ev["id"])
-            if not o:
-                return
-            for k in ("x", "y", "w", "h"):
-                o[k] = ev[k]
-        elif t == "del":
-            if objs.pop(ev["id"], None) is None:
-                return
-        elif t == "rmsegs":
-            x, y, w, h = ev["r"]
+class Sala:
+    """Estado de um quadro: traços, itens da IA e navegadores conectados."""
 
-            def dentro(s):
-                p = s["p"]
-                return all(x <= p[i] <= x + w and y <= p[i + 1] <= y + h
-                           for i in range(0, len(p) - 1, 2))
-            history[:] = [s for s in history if not dentro(s)]
-        else:
-            history.append(ev)
-        data = json.dumps(ev, separators=(",", ":"))
-        for q in clients:
-            q.put(data)
+    def __init__(self, dados=None):
+        d = dados or {}
+        self.lock = threading.Lock()
+        self.history = list(d.get("history", []))
+        self.objs = {o["id"]: o for o in d.get("objs", [])}
+        self.orient = d.get("orient", "land")
+        self.clients = []
+        self.sujo = False
+
+    def aplicar(self, ev):
+        if not isinstance(ev, dict) or ev.get("t") not in TIPOS:
+            return
+        with self.lock:
+            t = ev["t"]
+            if t == "clear":
+                self.history.clear()
+                self.objs.clear()
+            elif t == "orient":
+                self.orient = "port" if ev.get("v") == "port" else "land"
+            elif t == "obj":
+                self.objs[ev["id"]] = ev
+            elif t == "mv":
+                o = self.objs.get(ev["id"])
+                if not o:
+                    return
+                for k in ("x", "y", "w", "h"):
+                    o[k] = ev[k]
+            elif t == "del":
+                if self.objs.pop(ev["id"], None) is None:
+                    return
+            elif t == "rmsegs":
+                x, y, w, h = ev["r"]
+
+                def dentro(s):
+                    p = s["p"]
+                    return all(x <= p[i] <= x + w and y <= p[i + 1] <= y + h
+                               for i in range(0, len(p) - 1, 2))
+                self.history[:] = [s for s in self.history if not dentro(s)]
+            else:
+                self.history.append(ev)
+            self.sujo = True
+            data = json.dumps(ev, separators=(",", ":"))
+            for q in self.clients:
+                q.put(data)
+
+    def conectar(self, extra=None):
+        q = queue.Queue()
+        with self.lock:
+            init = {"t": "init", "orient": self.orient, "history": self.history,
+                    "objs": list(self.objs.values())}
+            init.update(extra or {})
+            init = json.dumps(init, separators=(",", ":"))
+            self.clients.append(q)
+        return q, init
+
+    def desconectar(self, q):
+        with self.lock:
+            if q in self.clients:
+                self.clients.remove(q)
+
+    def dados(self):
+        with self.lock:
+            return {"orient": self.orient, "history": list(self.history),
+                    "objs": list(self.objs.values())}
 
 
 def arquivo(nome):
@@ -71,11 +103,13 @@ def arquivo(nome):
 HTML = r"""<!doctype html>
 <html lang="pt-BR"><head>
 <meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <title>Quadro Branco</title>
 <style>
   *{box-sizing:border-box}
   html,body{margin:0;height:100%;background:#d9dce1;font-family:system-ui,sans-serif;overflow:hidden;overscroll-behavior:none}
+  [hidden]{display:none!important}
   #bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:6px 8px;background:#fff;border-bottom:1px solid #ccc}
   .cor{width:32px;height:32px;border-radius:50%;border:3px solid #fff;box-shadow:0 0 0 1px #999;cursor:pointer}
   .cor.on{box-shadow:0 0 0 3px #333}
@@ -115,6 +149,37 @@ HTML = r"""<!doctype html>
   .opts{display:grid;grid-template-columns:1fr 1fr;gap:8px}
   .opts button{height:auto;min-height:40px;padding:6px 8px;text-align:left}
   #svMsg{min-height:20px;font-size:14px;color:#555;margin:10px 0 6px}
+  /* reunião */
+  #reu{position:fixed;right:10px;bottom:10px;width:270px;max-height:72vh;display:flex;flex-direction:column;
+    background:#16181d;color:#fff;border-radius:14px;box-shadow:0 8px 30px rgba(0,0,0,.35);z-index:6;overflow:hidden}
+  #reuTop{display:flex;align-items:center;gap:8px;padding:8px 10px;font-size:14px}
+  #reuTop b{flex:1}
+  #reu button{height:32px;background:#2a2e36;border-color:#3a3f49;color:#fff}
+  #reu button.sair{background:#b91c1c;border-color:#b91c1c}
+  #reu button.off{background:#4b1d1d;border-color:#7f1d1d}
+  #reuGrid{display:flex;flex-direction:column;gap:6px;padding:0 8px;overflow:auto}
+  #reu.min #reuGrid,#reu.min .aviso{display:none}
+  .tile{position:relative;aspect-ratio:16/9;background:#262a33;border-radius:10px;overflow:hidden;flex-shrink:0;border:2px solid transparent}
+  .tile.fala{border-color:#22c55e}
+  .tile video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+  .tile.local video{transform:scaleX(-1)}
+  .tile:not(.comvideo) video{display:none}
+  .tile.comvideo .av{display:none}
+  .tile .av{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:34px;font-weight:700;color:#c4b5fd}
+  .tile .nm{position:absolute;left:6px;bottom:5px;font-size:12px;background:rgba(0,0,0,.55);padding:2px 7px;border-radius:8px;max-width:90%;
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  #reuCtl{display:flex;gap:6px;padding:8px;justify-content:center;flex-wrap:wrap}
+  #reu .aviso{font-size:12px;color:#c9ccd3;padding:0 10px 4px}
+  @media (max-width:600px){
+    #reu{left:8px;right:8px;width:auto;bottom:8px;max-height:46vh}
+    #reuGrid{flex-direction:row;padding-bottom:4px}
+    .tile{width:132px}
+  }
+  #ataLista{max-height:52vh;overflow:auto;border:1px solid #e3e5e8;border-radius:8px;padding:8px 10px;font-size:14px;line-height:1.45;margin-bottom:10px}
+  #ataLista .it{margin:0 0 8px}
+  #ataLista .hr{color:#6b7280;font-variant-numeric:tabular-nums;margin-right:6px}
+  #ataLista .vazio{color:#6b7280}
+  .acts .perigo{color:#b91c1c}
 </style></head><body>
 <div id="bar">
   <span class="cor on" data-c="#111111" style="background:#111"></span>
@@ -128,6 +193,8 @@ HTML = r"""<!doctype html>
   <button id="iab" class="ia">✨ IA</button>
   <button id="rb" class="ia">🪄 Rabisco</button>
   <button id="svb">💾 Salvar</button>
+  <button id="reub" hidden>🎥 Reunião</button>
+  <button id="atab" hidden>📝 Ata</button>
   <button id="gi">Girar quadro</button>
   <button id="cl">Limpar</button>
   <span id="st" title="Conexão"></span>
@@ -139,6 +206,30 @@ HTML = r"""<!doctype html>
   <button id="selRab">↩ Voltar ao rabisco</button>
   <button id="selSv">💾 Salvar</button>
   <button id="selDel">🗑 Excluir</button>
+</div>
+<div id="reu" hidden>
+  <div id="reuTop"><b>🎥 Reunião</b><span id="reuN"></span><button id="reuMin" title="Minimizar">▾</button></div>
+  <div class="aviso">📝 As falas são transcritas para a ata deste quadro.</div>
+  <div id="reuGrid"></div>
+  <div id="reuCtl">
+    <button id="reuMic">🎤 Microfone</button>
+    <button id="reuCam">📷 Câmera</button>
+    <button id="reuSom" hidden>🔊 Ativar som</button>
+    <button id="reuSair" class="sair">Sair</button>
+  </div>
+  <div id="reuAudio" hidden></div>
+</div>
+<div id="atam" class="modal" hidden>
+  <div class="box">
+    <h3>📝 Ata da reunião</h3>
+    <div id="ataLista"></div>
+    <div class="acts" style="flex-wrap:wrap">
+      <button id="ataTxt">Baixar .txt</button>
+      <button id="ataPdf">Baixar PDF</button>
+      <button id="ataLimpar" class="perigo">Limpar ata</button>
+      <button id="ataFechar">Fechar</button>
+    </div>
+  </div>
 </div>
 <div id="sv" class="modal" hidden>
   <div class="box">
@@ -178,6 +269,8 @@ HTML = r"""<!doctype html>
 </div>
 <script>
 const myId = Math.random().toString(36).slice(2);
+const BASE = location.pathname.replace(/\/+$/, '');   // '' no modo local, '/s/<link>' online
+let readonly = false;
 const cv = document.getElementById('c'), ctx = cv.getContext('2d');
 const bar = document.getElementById('bar');
 const $ = id => document.getElementById(id);
@@ -262,12 +355,12 @@ function drawSel(){
 
 /* ---- envio em ordem, um pedido por vez ---- */
 let outbox = [], sending = false;
-function send(ev){ ev.from = myId; outbox.push(ev); pump(); }
+function send(ev){ if (readonly) return; ev.from = myId; outbox.push(ev); pump(); }
 async function pump(){
   if (sending || !outbox.length) return;
   sending = true;
   const batch = outbox; outbox = [];
-  try { await fetch('/send', {method:'POST', body: JSON.stringify(batch)}); } catch(e) {}
+  try { await fetch(BASE + '/send', {method:'POST', body: JSON.stringify(batch)}); } catch(e) {}
   sending = false; pump();
 }
 
@@ -293,7 +386,7 @@ function sendMv(o, force){
   send({t:'mv', id:o.id, x:o.x, y:o.y, w:o.w, h:o.h});
 }
 cv.addEventListener('pointerdown', e => {
-  if (active || drag) return;
+  if (active || drag || readonly) return;
   cv.setPointerCapture(e.pointerId);
   const [x, y] = pt(e);
   if (mode === 'laco'){
@@ -481,6 +574,183 @@ $('sv').addEventListener('click', async e => {
   } catch (err){ $('svMsg').textContent = 'Não deu para salvar: ' + (err.message || err); }
 });
 
+/* ---- reunião (LiveKit) ---- */
+let lkPronto = null, room = null;
+function carregaLK(){
+  if (!lkPronto) lkPronto = new Promise((ok, falha) => {
+    const s = document.createElement('script'); s.src = '/livekit-client.umd.js';
+    s.onload = () => ok(window.LivekitClient);
+    s.onerror = () => { lkPronto = null; falha(new Error('o módulo de reunião não carregou')); };
+    document.head.appendChild(s);
+  });
+  return lkPronto;
+}
+function pedeNome(){
+  let n = '';
+  try { n = localStorage.getItem('qb_nome') || ''; } catch(e) {}
+  n = prompt('Seu nome na reunião:', n);
+  if (n === null) return null;
+  n = n.trim().slice(0, 40) || 'Participante';
+  try { localStorage.setItem('qb_nome', n); } catch(e) {}
+  return n;
+}
+function tile(p, local){
+  let t = [...document.querySelectorAll('#reuGrid .tile')].find(x => x.dataset.id === p.identity);
+  if (!t){
+    t = document.createElement('div'); t.className = 'tile' + (local ? ' local' : ''); t.dataset.id = p.identity;
+    t.innerHTML = '<div class="av"></div><span class="nm"></span>';
+    if (local) $('reuGrid').prepend(t); else $('reuGrid').appendChild(t);
+  }
+  const nome = p.name || p.identity;
+  t.querySelector('.av').textContent = (nome.trim()[0] || '?').toUpperCase();
+  t.querySelector('.nm').textContent = nome + (local ? ' (você)' : '');
+  contaGente();
+  return t;
+}
+function contaGente(){ $('reuN').textContent = room ? '· ' + (room.remoteParticipants.size + 1) : ''; }
+function poeVideo(t, track){
+  t.querySelectorAll('video').forEach(v => v.remove());
+  const v = track.attach(); v.muted = true; v.playsInline = true; t.prepend(v); t.classList.add('comvideo');
+}
+function tiraTile(id){ const t = [...document.querySelectorAll('#reuGrid .tile')].find(x => x.dataset.id === id); if (t) t.remove(); contaGente(); }
+function botoesReu(){
+  if (!room) return;
+  const lp = room.localParticipant;
+  $('reuMic').textContent = lp.isMicrophoneEnabled ? '🎤 Microfone' : '🔇 Mudo';
+  $('reuMic').classList.toggle('off', !lp.isMicrophoneEnabled);
+  $('reuCam').textContent = lp.isCameraEnabled ? '📷 Câmera' : '🚫 Câmera';
+  $('reuCam').classList.toggle('off', !lp.isCameraEnabled);
+}
+async function entrarReuniao(){
+  if (room){ $('reu').hidden = false; $('reu').classList.remove('min'); return; }
+  const nome = pedeNome(); if (nome === null) return;
+  $('reub').disabled = true;
+  try {
+    const L = await carregaLK();
+    const r = await fetch(BASE + '/reuniao?nome=' + encodeURIComponent(nome));
+    const cred = await r.json();
+    if (!r.ok) throw new Error(cred.erro || 'reunião indisponível');
+    room = new L.Room({adaptiveStream: true, dynacast: true});
+    const E = L.RoomEvent;
+    room.on(E.ParticipantConnected, p => tile(p))
+        .on(E.ParticipantDisconnected, p => tiraTile(p.identity))
+        .on(E.TrackSubscribed, (track, pub, p) => {
+          if (track.kind === 'video') poeVideo(tile(p), track);
+          else if (track.kind === 'audio') $('reuAudio').appendChild(track.attach());
+        })
+        .on(E.TrackUnsubscribed, (track, pub, p) => {
+          track.detach().forEach(el => el.remove());
+          if (track.kind === 'video') tile(p).classList.remove('comvideo');
+        })
+        .on(E.TrackMuted, (pub, p) => { if (pub.kind === 'video') tile(p, p === room.localParticipant).classList.remove('comvideo'); botoesReu(); })
+        .on(E.TrackUnmuted, (pub, p) => { if (pub.kind === 'video' && pub.track) poeVideo(tile(p, p === room.localParticipant), pub.track); botoesReu(); })
+        .on(E.LocalTrackPublished, pub => { if (pub.kind === 'video') poeVideo(tile(room.localParticipant, true), pub.track); botoesReu(); })
+        .on(E.LocalTrackUnpublished, pub => { if (pub.kind === 'video') tile(room.localParticipant, true).classList.remove('comvideo'); botoesReu(); })
+        .on(E.ActiveSpeakersChanged, fal => {
+          const ids = new Set(fal.map(p => p.identity));
+          document.querySelectorAll('#reuGrid .tile').forEach(t => t.classList.toggle('fala', ids.has(t.dataset.id)));
+        })
+        .on(E.AudioPlaybackStatusChanged, () => { $('reuSom').hidden = room.canPlaybackAudio; })
+        .on(E.Disconnected, () => sairUI());
+    await Promise.race([
+      room.connect(cred.url, cred.token, {websocketTimeout: 12000, maxRetries: 1}),
+      new Promise((_, falha) => setTimeout(() => falha(new Error(
+        'o servidor de reunião não respondeu. Se você administra o servidor, confira se o LiveKit está ' +
+        'rodando e se as portas 7881/tcp e 7882-7883/udp estão liberadas')), 25000)),
+    ]);
+    $('reuGrid').innerHTML = ''; $('reu').hidden = false;
+    tile(room.localParticipant, true);
+    room.remoteParticipants.forEach(p => tile(p));
+    $('reuMic').hidden = $('reuCam').hidden = !cred.pode_falar;
+    if (cred.pode_falar){
+      try { await room.localParticipant.enableCameraAndMicrophone(); }
+      catch (e){
+        try { await room.localParticipant.setMicrophoneEnabled(true); } catch (e2) {}
+        alert('Não deu para usar a câmera ou o microfone: ' + (e.message || e) +
+              '\nConfira se o navegador tem permissão.');
+      }
+    }
+    try { await room.startAudio(); } catch (e) {}
+    $('reuSom').hidden = room.canPlaybackAudio;
+    botoesReu();
+  } catch (e){
+    alert('Não foi possível entrar na reunião: ' + (e.message || e));
+    if (room){ try { room.disconnect(); } catch (e2) {} }
+    room = null;
+  } finally { $('reub').disabled = false; }
+}
+function sairUI(){
+  room = null; $('reu').hidden = true; $('reuGrid').innerHTML = ''; $('reuAudio').innerHTML = '';
+  $('reub').textContent = '🎥 Reunião';
+}
+$('reub').onclick = entrarReuniao;
+$('reuSair').onclick = () => { if (room) room.disconnect(); else sairUI(); };
+$('reuMin').onclick = () => { $('reu').classList.toggle('min'); $('reuMin').textContent = $('reu').classList.contains('min') ? '▴' : '▾'; };
+$('reuMic').onclick = async () => { if (room){ await room.localParticipant.setMicrophoneEnabled(!room.localParticipant.isMicrophoneEnabled); botoesReu(); } };
+$('reuCam').onclick = async () => {
+  if (!room) return;
+  try { await room.localParticipant.setCameraEnabled(!room.localParticipant.isCameraEnabled); }
+  catch (e){ alert('Não deu para ligar a câmera: ' + (e.message || e)); }
+  botoesReu();
+};
+$('reuSom').onclick = async () => { if (room){ await room.startAudio(); $('reuSom').hidden = room.canPlaybackAudio; } };
+
+/* ---- ata ---- */
+let ata = [];
+function hora(t){ return new Date(t * 1000).toLocaleTimeString('pt-BR'); }
+function mostraAta(){
+  $('atab').textContent = '📝 Ata' + (ata.length ? ' (' + ata.length + ')' : '');
+  if ($('atam').hidden) return;
+  const L = $('ataLista'); L.innerHTML = '';
+  if (!ata.length){
+    L.innerHTML = '<div class="vazio">Nada transcrito ainda. Entre na reunião e fale: o texto aparece aqui alguns segundos depois de cada fala.</div>';
+    return;
+  }
+  [...ata].sort((a, b) => a.t - b.t).forEach(it => {
+    const d = document.createElement('div'); d.className = 'it';
+    const h = document.createElement('span'); h.className = 'hr'; h.textContent = hora(it.t);
+    const n = document.createElement('b'); n.textContent = it.nome + ': ';
+    d.append(h, n, document.createTextNode(it.texto));
+    L.appendChild(d);
+  });
+  L.scrollTop = L.scrollHeight;
+}
+function ataTexto(){
+  const titulo = document.title.replace(' · Quadro Branco', '');
+  const linhas = [...ata].sort((a, b) => a.t - b.t).map(it => `[${hora(it.t)}] ${it.nome}: ${it.texto}`);
+  const dia = ata.length ? new Date(Math.min(...ata.map(i => i.t)) * 1000).toLocaleDateString('pt-BR') : new Date().toLocaleDateString('pt-BR');
+  return {titulo: `Ata: ${titulo} (${dia})`, linhas};
+}
+$('atab').onclick = () => { $('atam').hidden = false; mostraAta(); };
+$('ataFechar').onclick = () => $('atam').hidden = true;
+$('ataTxt').onclick = () => {
+  const {titulo, linhas} = ataTexto();
+  baixar(new Blob([titulo + '\n\n' + linhas.join('\n') + '\n'], {type: 'text/plain;charset=utf-8'}), 'ata_' + carimbo() + '.txt');
+};
+$('ataPdf').onclick = async () => {
+  try {
+    await carregaJsPDF();
+    const {titulo, linhas} = ataTexto();
+    const doc = new window.jspdf.jsPDF({unit: 'mm', format: 'a4'});
+    const m = 15, larg = doc.internal.pageSize.getWidth() - 2*m, alt = doc.internal.pageSize.getHeight();
+    let y = m + 4;
+    doc.setFont('helvetica', 'bold'); doc.setFontSize(14); doc.text(titulo, m, y); y += 10;
+    doc.setFont('helvetica', 'normal'); doc.setFontSize(11);
+    for (const l of (linhas.length ? linhas : ['(ata vazia)'])){
+      for (const parte of doc.splitTextToSize(l, larg)){
+        if (y > alt - m){ doc.addPage(); y = m + 4; }
+        doc.text(parte, m, y); y += 5.5;
+      }
+      y += 1.5;
+    }
+    doc.save('ata_' + carimbo() + '.pdf');
+  } catch (e){ alert('Não deu para gerar o PDF: ' + (e.message || e)); }
+};
+$('ataLimpar').onclick = async () => {
+  if (!confirm('Apagar toda a ata deste quadro? Não dá para desfazer.')) return;
+  await fetch(BASE + '/ata/limpar', {method: 'POST'});
+};
+
 /* ---- rabisco -> IA ---- */
 function dentro(s, r){
   const p = s.p;
@@ -585,7 +855,7 @@ $('iaGo').onclick = gerar;
 $('iaTxt').addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) gerar(); });
 
 async function api(body, signal){
-  const r = await fetch('/ai', {method:'POST', body: JSON.stringify(body), signal});
+  const r = await fetch(BASE + '/ai', {method:'POST', body: JSON.stringify(body), signal});
   return r.json();
 }
 let mmN = 0;
@@ -696,13 +966,28 @@ function inserir(modo, src, r){
 
 /* ---- recebendo do servidor ---- */
 const st = $('st');
-const es = new EventSource('/events');
+const es = new EventSource(BASE + '/events');
 es.onopen = () => st.style.background = '#2a2';
 es.onerror = () => st.style.background = '#c33';
 es.onmessage = m => {
   const ev = JSON.parse(m.data);
-  if (ev.t === 'init'){ segs = ev.history; objs = ev.objs; setOrient(ev.orient); updSel(); }
+  if (ev.t === 'init'){
+    segs = ev.history; objs = ev.objs;
+    if (ev.nome) document.title = ev.nome + ' · Quadro Branco';
+    if (ev.ia === false) ['iab', 'rb', 'selIa'].forEach(id => $(id).hidden = true);
+    if (ev.ro) somenteLeitura();
+    if (ev.reuniao){ $('reub').hidden = false; $('atab').hidden = false; $('ataLimpar').hidden = !!ev.ro; }
+    ata = ev.ata || []; mostraAta();
+    setOrient(ev.orient); updSel();
+  }
   else if (ev.t === 'clear'){ segs = []; objs = []; sel = null; updSel(); redraw(); }
+  else if (ev.t === 'fim'){
+    es.close(); readonly = true;
+    document.body.innerHTML = '<div style="font:18px system-ui;padding:40px;text-align:center">' +
+      'Este link de convite foi desativado.<br>Peça um link novo a quem te convidou.</div>';
+  }
+  else if (ev.t === 'ata'){ ata.push(ev.item); mostraAta(); }
+  else if (ev.t === 'ata_limpa'){ ata = []; mostraAta(); }
   else if (ev.t === 'orient'){ if (ev.from !== myId) setOrient(ev.v); }
   else if (ev.from === myId) return;
   else if (ev.t === 'seg'){ segs.push(ev); drawSeg(ev); }
@@ -722,13 +1007,23 @@ es.onmessage = m => {
     redraw();
   }
 };
+function somenteLeitura(){
+  readonly = true; setMode('draw');
+  [...bar.children].forEach(el => { if (!['svb', 'st', 'reub', 'atab'].includes(el.id)) el.hidden = true; });
+  const tag = document.createElement('span');
+  tag.textContent = '👁 Somente visualização'; tag.style.cssText = 'font-size:14px;color:#555;padding:0 6px';
+  bar.insertBefore(tag, $('svb'));
+  cv.style.cursor = 'default';
+}
 addEventListener('resize', resize);
 setIaModo('diagrama');
 resize();
 </script></body></html>"""
 
 
-class Handler(BaseHTTPRequestHandler):
+class BaseHandler(BaseHTTPRequestHandler):
+    """Partes comuns ao quadro local e ao servidor online."""
+
     def log_message(self, *a):
         pass
 
@@ -736,39 +1031,44 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
         for k, v in (extra or {}).items():
             self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
-    def do_GET(self):
-        path = self.path.split("?")[0]
-        if path == "/events":
-            return self.events()
-        if path in ("/", "/index.html"):
-            return self._send(200, "text/html; charset=utf-8", HTML.encode())
+    def _json(self, code, obj, extra=None):
+        self._send(code, "application/json; charset=utf-8",
+                   json.dumps(obj, ensure_ascii=False).encode(), extra)
+
+    def _estatico(self, path):
         if path == "/favicon.ico":
             self.send_response(204)
             self.end_headers()
-            return
-        if path in ("/mermaid.min.js", "/jspdf.umd.min.js"):
+            return True
+        if path in ("/mermaid.min.js", "/jspdf.umd.min.js", "/livekit-client.umd.js"):
             p = arquivo(path[1:])
             if p:
                 with open(p, "rb") as f:
-                    return self._send(200, "application/javascript", f.read(),
-                                      {"Cache-Control": "max-age=86400"})
-        self.send_error(404)
+                    self._send(200, "application/javascript", f.read(),
+                               {"Cache-Control": "max-age=86400"})
+                return True
+        return False
 
-    def events(self):
+    def _body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > MAX_CORPO:
+            raise ValueError("pedido grande demais")
+        return json.loads(self.rfile.read(n) or b"null")
+
+    def _eventos(self, sala, extra=None):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
-        q = queue.Queue()
-        with lock:
-            init = json.dumps({"t": "init", "orient": state["orient"], "history": history,
-                               "objs": list(objs.values())})
-            clients.append(q)
+        q, init = sala.conectar(extra)
         try:
             self.wfile.write(f"data: {init}\n\n".encode())
             self.wfile.flush()
@@ -782,36 +1082,51 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
         finally:
-            with lock:
-                if q in clients:
-                    clients.remove(q)
+            sala.desconectar(q)
 
-    def _body(self):
-        n = int(self.headers.get("Content-Length", 0))
-        return json.loads(self.rfile.read(n))
+    def _envio(self, sala):
+        try:
+            evs = self._body()
+            for ev in evs if isinstance(evs, list) else []:
+                sala.aplicar(ev)
+        except (ValueError, KeyError, TypeError, IndexError):
+            pass
+        self.send_response(204)
+        self.end_headers()
+
+    def _ia(self, cfg=None):
+        try:
+            b = self._body()
+            txt = ia.gerar(b.get("modo"), b.get("pedido"), b.get("atual"),
+                           b.get("codigo"), b.get("erro"), cfg=cfg, imagem=b.get("imagem"))
+            out = {"ok": True, "content": txt}
+        except ia.IAErro as e:
+            out = {"ok": False, "error": str(e)}
+        except Exception as e:                      # noqa: BLE001
+            out = {"ok": False, "error": f"Erro inesperado: {e}"}
+        self._json(200, out)
+
+
+SALA = Sala()          # o quadro do modo local (uma sala só)
+
+
+class Handler(BaseHandler):
+    """Quadro local: uma sala, sem senha, para a rede de casa ou o cabo USB."""
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path == "/events":
+            return self._eventos(SALA)
+        if path in ("/", "/index.html"):
+            return self._send(200, "text/html; charset=utf-8", HTML.encode())
+        if not self._estatico(path):
+            self.send_error(404)
 
     def do_POST(self):
         if self.path == "/send":
-            try:
-                for ev in self._body():
-                    if isinstance(ev, dict) and ev.get("t") in ("seg", "clear", "orient", "obj", "mv", "del", "rmsegs"):
-                        broadcast(ev)
-            except (ValueError, KeyError, TypeError):
-                pass
-            self.send_response(204)
-            self.end_headers()
+            self._envio(SALA)
         elif self.path == "/ai":
-            try:
-                b = self._body()
-                txt = ia.gerar(b.get("modo"), b.get("pedido"), b.get("atual"),
-                               b.get("codigo"), b.get("erro"), imagem=b.get("imagem"))
-                out = {"ok": True, "content": txt}
-            except ia.IAErro as e:
-                out = {"ok": False, "error": str(e)}
-            except Exception as e:                      # noqa: BLE001
-                out = {"ok": False, "error": f"Erro inesperado: {e}"}
-            self._send(200, "application/json; charset=utf-8",
-                       json.dumps(out, ensure_ascii=False).encode())
+            self._ia()
         else:
             self.send_error(404)
 

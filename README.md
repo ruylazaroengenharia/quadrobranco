@@ -18,6 +18,8 @@ Você desenha no celular e o desenho aparece na hora no computador (e vice-versa
 - **🪄 Rabisco → IA**: contorne um rabisco feito à mão e a IA o transforma em **diagrama**, **texto** (lê a letra de mão) ou **desenho limpo** — no mesmo lugar, com opção de voltar ao rabisco original.
 - **Itens editáveis**: mover, redimensionar, excluir e **alterar com IA** ("adicione um setor de compras").
 - **💾 Exportar**: quadro inteiro ou item em **PNG**, **PDF** e **SVG**; diagramas também em **código Mermaid (`.mmd`)** ou abrindo direto no **[Mermaid Live](https://mermaid.live)**.
+- **🌐 Modo online**: rode num servidor (VPS) com HTTPS; você cria quadros privados num painel com senha e envia **links de convite** — um para quem desenha e outro só para ver. Veja o guia **[ONLINE.md](ONLINE.md)**.
+- **🎥 Reunião com vídeo + 📝 ata automática** (modo online): reunião dentro do quadro com [LiveKit](https://github.com/livekit/livekit) e transcrição de cada participante com **Whisper local** ([faster-whisper](https://github.com/SYSTRAN/faster-whisper)). A ata pode ser baixada em .txt ou PDF.
 - **Várias IAs**: Ollama (grátis, roda no seu PC), Claude, OpenAI e qualquer serviço compatível (Google Gemini, DeepSeek, Groq, OpenRouter, Kimi, LM Studio…).
 
 ### Do rabisco ao diagrama
@@ -34,6 +36,8 @@ Você desenha no celular e o desenho aparece na hora no computador (e vice-versa
 
 ## 🚀 Como usar
 
+> Quer usar pela internet, com convites? Veja **[ONLINE.md](ONLINE.md)**. As opções abaixo são para usar em casa (Wi-Fi ou cabo).
+
 ### Opção 1 — Executável (Windows)
 
 Baixe o `QuadroBranco.exe` na página de [Releases](../../releases) (se houver) ou gere o seu (veja [Gerar o executável](#-gerar-o-executável-windows)). Dê dois cliques e pronto.
@@ -43,7 +47,7 @@ Baixe o `QuadroBranco.exe` na página de [Releases](../../releases) (se houver) 
 Requer **Python 3.9+**.
 
 ```bash
-git clone https://github.com/SEU-USUARIO/QuadroBranco.git
+git clone https://github.com/ruylazaroengenharia/quadrobranco.git
 cd QuadroBranco
 pip install -r requirements.txt
 python quadro_app.py
@@ -108,11 +112,23 @@ QuadroBranco/
 ├── quadro.py          # servidor do quadro + página web (desenho, sincronização, IA, exportação)
 ├── quadro_app.py      # janela do programa (Wi-Fi, cabo USB, configuração da IA)
 ├── ia.py              # integração com as IAs (Ollama, Claude, OpenAI e compatíveis)
+├── servidor.py        # modo online: quadros privados com links de convite e painel /admin
 ├── construir.bat      # gera o QuadroBranco.exe com PyInstaller
 ├── requirements.txt
+├── Dockerfile         # imagem do modo online
+├── docker-compose.yml # app + Caddy (HTTPS automático)
+├── Caddyfile
+├── livekit.yaml       # configuração do servidor de reunião (LiveKit)
+├── transcritor/       # serviço que transcreve a reunião com faster-whisper
+│   ├── transcritor.py
+│   ├── requirements.txt
+│   └── Dockerfile
+├── .env.exemplo       # modelo de configuração do servidor
+├── ONLINE.md          # guia de instalação na VPS
 ├── vendor/            # bibliotecas JavaScript servidas localmente (funciona sem internet)
 │   ├── mermaid.min.js
-│   └── jspdf.umd.min.js
+│   ├── jspdf.umd.min.js
+│   └── livekit-client.umd.js
 └── docs/              # imagens do README
 ```
 
@@ -125,7 +141,9 @@ QuadroBranco/
 
 ## ⚠️ Segurança
 
-O quadro não tem senha: **qualquer pessoa na mesma rede** que souber o endereço pode abrir e desenhar. Use em redes confiáveis (casa, escritório) ou pelo cabo USB.
+No **modo local** (`quadro_app.py` / `.exe`) o quadro não tem senha: **qualquer pessoa na mesma rede** que souber o endereço pode abrir e desenhar. Use em redes confiáveis (casa, escritório) ou pelo cabo USB.
+
+No **modo online** (`servidor.py`) cada quadro só abre com o link secreto, e só o administrador cria quadros. Detalhes em [ONLINE.md](ONLINE.md#segurança).
 
 ## 📄 Licença
 
@@ -134,3 +152,6 @@ Distribuído sob a licença MIT — veja [LICENSE](LICENSE).
 Bibliotecas de terceiros incluídas em `vendor/`:
 - [Mermaid](https://github.com/mermaid-js/mermaid) — licença MIT
 - [jsPDF](https://github.com/parallax/jsPDF) — licença MIT
+- [LiveKit client](https://github.com/livekit/client-sdk-js) — licença Apache 2.0
+
+Serviços usados no modo online (instalados pelo Docker): [LiveKit Server](https://github.com/livekit/livekit) (Apache 2.0), [faster-whisper](https://github.com/SYSTRAN/faster-whisper) (MIT) e [Caddy](https://github.com/caddyserver/caddy) (Apache 2.0).
